@@ -20,8 +20,8 @@ struct VeryAimer::Impl {
         int sample_horizon;
         double fire_delay_min;
         double fire_delay_max;
-        double max_yaw_acc; // rad/s², passed directly to the trajectory planner
-        double max_pitch_acc; // rad/s²
+        double max_yaw_acc;
+        double max_pitch_acc;
         double prediction_delay;
         double aim_center_more_prediction_time;
         double shooting_range_h;
@@ -50,13 +50,6 @@ struct VeryAimer::Impl {
     using MPCType = dta_utils::TinyMpcTrajectory;
     Impl(const YAML::Node& config) {
         params_.load(config);
-        AWAKENING_INFO(
-            "very_aimer acceleration limits: yaw={} rad/s^2 ({} deg/s^2), pitch={} rad/s^2 ({} deg/s^2)",
-            params_.max_yaw_acc,
-            angles::to_degrees(params_.max_yaw_acc),
-            params_.max_pitch_acc,
-            angles::to_degrees(params_.max_pitch_acc)
-        );
         ballistic_trajectory_ = BallisticTrajectory::create(config["ballistic_trajectory"]);
         base_yaw_offset_rad_ = angles::from_degrees(config["base_yaw_offset"].as<double>());
         base_pitch_offset_rad_ = angles::from_degrees(config["base_pitch_offset"].as<double>());
@@ -79,6 +72,9 @@ struct VeryAimer::Impl {
         const auto& target_state = target.get_target_state();
         const auto armors_pose = target_state.get_armors_pose(target.target_number);
         const int armor_num = static_cast<int>(armors_pose.size());
+        if (armor_num <= 0) {
+            return -1;
+        }
         int i_chosen = 0;
         const double center_yaw = std::atan2(target_state.pos().y(), target_state.pos().x());
         auto delta_angle = [&](int i) {
@@ -167,6 +163,20 @@ struct VeryAimer::Impl {
     ) const noexcept {
         dta_utils::ControlPoint cp;
         auto p = armor_pose.translation() - shoot_in_gimbal_odom.translation();
+        const double control_distance = p.head<2>().norm();
+        // 转到云台系再判"在不在前方"：GIMBAL_ODOM 的 +x 是启动瞬间的朝向，不能当车头
+        const Vec3 p_gimbal = gimbal_in_gimbal_odom.linear().transpose() * p;
+        if (control_distance < 0.30 || p_gimbal.x() <= 0.05) {
+            cp.valid = false;
+            AWAKENING_WARN(
+                "very_aimer: get_control_point: rejected invalid aim point: [{}, {}, {}], distance: {}",
+                p.x(),
+                p.y(),
+                p.z(),
+                control_distance
+            );
+            return cp;
+        }
         auto desired_pitch_opt = ballistic_trajectory_->solve_pitch(p, bullet_speed);
         if (!desired_pitch_opt) {
             cp.valid = false;
@@ -208,6 +218,11 @@ struct VeryAimer::Impl {
         const auto& target_state = target.get_target_state();
         const int selected_armor = select_armor(target, fsm);
         auto armors_pose = target_state.get_armors_pose(target.target_number);
+        if (selected_armor < 0 || selected_armor >= static_cast<int>(armors_pose.size())) {
+            dta_utils::ControlPoint cp;
+            cp.valid = false;
+            return cp;
+        }
         if (fsm == AutoAimFsm::AIM_WHOLE_CAR_CENTER) { //瞄准中间把目标推回原来板子的位置
             auto p = target_state.pos() - shoot_in_gimbal_odom.translation();
             double center_xy_dis = std::hypot(p.x(), p.y());
@@ -238,6 +253,9 @@ struct VeryAimer::Impl {
         const int roughly_select = select_armor(hit_time_target, fsm);
         const auto __armors_pose =
             hit_time_target.get_target_state().get_armors_pose(hit_time_target.target_number);
+        if (roughly_select < 0 || roughly_select >= static_cast<int>(__armors_pose.size())) {
+            return std::nullopt;
+        }
         auto prev_pitch_and_fly_time_opt = ballistic_trajectory_->solve_pitch_and_flytime(
             __armors_pose[roughly_select].translation() - shoot_in_gimbal_odom.translation(),
             bullet_speed
@@ -326,8 +344,8 @@ struct VeryAimer::Impl {
     Trajectory<AimPoint, double> aim_center_aim_traj_;
     Trajectory<dta_utils::GimbalState, double> aim_center_target_traj_;
     dta_utils::ControlPoint aim_center_target_traj_cp0_;
-    double last_fly_time_;
-    int last_select_;
+    double last_fly_time_ = 0.0;
+    int last_select_ = -1;
     [[nodiscard]] GimbalCmd very_aim(
         const ArmorTarget& _target,
         double bullet_speed,
@@ -448,6 +466,25 @@ struct VeryAimer::Impl {
 
                 return true;
             };
+            auto build_hold = [&](auto& traj_gs,
+                                  auto& traj_ap,
+                                  const dta_utils::ControlPoint& _cp0,
+                                  int horizon,
+                                  double dt) {
+                // 轨迹中只要有一个预测点被 PnP 噪声推到枪口前（0.1~0.3m），
+                // 原实现会让整条轨迹构建失败，standard 随后发 idle/保持上一帧，
+                // 云台表现为突然不动。这里退化为“保持当前有效控制点”的
+                // 常值轨迹，至少不会丢输出，也不会把非法点送给 MPC。
+                const int half = horizon / 2;
+                for (int i = -half; i <= half; ++i) {
+                    dta_utils::GimbalState gs;
+                    gs.aim_id = _cp0.aim_id;
+                    gs.yaw_state.p = 0.0;
+                    gs.pitch_state.p = 0.0;
+                    traj_gs.push_back(gs, i * dt);
+                    traj_ap.push_back(_cp0.aim_point, i * dt);
+                }
+            };
             limit_traj_cp0_ = cp0;
             limit_traj_.clear();
             aim_traj_.clear();
@@ -455,7 +492,12 @@ struct VeryAimer::Impl {
             aim_traj_.reserve(horizon + 1);
 
             if (!build_traj(limit_traj_, aim_traj_, limit_traj_cp0_, fsm, horizon, dt)) {
-                return cmd;
+                AWAKENING_WARN(
+                    "very_aimer: build_traj failed, holding current valid control point"
+                );
+                limit_traj_.clear();
+                aim_traj_.clear();
+                build_hold(limit_traj_, aim_traj_, limit_traj_cp0_, horizon, dt);
             }
             if (!mpc_traj_) {
                 limit_traj_.build_limit(params_.max_yaw_acc, params_.max_pitch_acc, time_in_traj);
@@ -588,8 +630,6 @@ struct VeryAimer::Impl {
         double target_pitch =
             angles::normalize_angle(target_gimbal_state.pitch_state.p + target_traj_cp0.pitch);
         cmd.timestamp = Clock::now();
-        // Planner states use rad, rad/s, rad/s². Command/debug fields use
-        // deg, deg/s, deg/s²; the sentry wire frame sends only the angles.
         cmd.yaw = angles::to_degrees(control_yaw);
         cmd.v_yaw = angles::to_degrees(control.yaw_state.v);
         cmd.a_yaw = angles::to_degrees(control.yaw_state.a);
