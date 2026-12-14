@@ -732,6 +732,8 @@ public:
         double dt;
         int max_iter;
     } params_;
+    // 上一次 tiny_solve 的状态：1 = 收敛，11 = 达到 max_iter 未收敛。仅供诊断读取。
+    int last_status { -1 };
     void reset() {
         auto make_even = [](int x) { return x % 2 == 0 ? x : x + 1; };
         const int mpc_horizon = make_even(params_.horizon) + 1;
@@ -755,7 +757,8 @@ public:
         Trajectory<GimbalState::State, double>& control_traj,
         double t_current,
         bool start_at_now = false,
-        std::optional<double> x0_vel_override = std::nullopt
+        std::optional<double> x0_vel_override = std::nullopt,
+        std::optional<double> x0_pos_override = std::nullopt
     ) {
         auto make_even = [](int x) { return x % 2 == 0 ? x : x + 1; };
         const int mpc_horizon = make_even(params_.horizon) + 1;
@@ -780,9 +783,17 @@ public:
         }
         Eigen::VectorXd x0(2);
         x0 << traj_eigen(0, 0), traj_eigen(1, 0);
+        // 位置初态可由调用方用实测云台角覆盖（vision-d 的 yaw_x0 用 state.yaw - yaw0）。
+        // 只改 x0，不动 Xref：参考轨迹仍然是原样的参考。
+        if (x0_pos_override.has_value() && std::isfinite(*x0_pos_override)) {
+            x0(0) = *x0_pos_override;
+        }
         tiny_set_x0(_solver, x0);
         _solver->work->Xref = traj_eigen.block(0, 0, 2, mpc_horizon);
         tiny_solve(_solver);
+        // 求解状态：1 = 收敛，11 = 达到 max_iter 未收敛（TinyMPC 的 status 只有这两种）。
+        // 未收敛时 x 基本停在 x0、u≈0，若还拿去生成 control_traj，下发的就是"原地别动"。
+        last_status = _solver->work->status;
         if (!_solver->work->status)
             return false;
         control_traj.clear();
@@ -845,7 +856,8 @@ public:
         double t_current,
         bool start_at_now = false,
         std::optional<double> x0_yaw_vel = std::nullopt,
-        std::optional<double> x0_pitch_vel = std::nullopt
+        std::optional<double> x0_pitch_vel = std::nullopt,
+        std::optional<double> x0_yaw_pos = std::nullopt
     ) {
         unwrap_states(ref_traj.get_cp_vec());
         Trajectory<GimbalState::State, double> yaw_ref_traj;
@@ -900,7 +912,8 @@ public:
                         yaw_control_traj_,
                         t_current,
                         start_at_now,
-                        x0_yaw_vel
+                        x0_yaw_vel,
+                        x0_yaw_pos
                     );
                 },
                 [&]() {
@@ -922,14 +935,28 @@ public:
         GimbalState::State pitch = pitch_control_traj_.state_at(t);
         return GimbalState(yaw, pitch);
     }
+    // 上一次 yaw 求解的状态（1=收敛，11=未收敛），用于诊断"命令原地不动"这类现象。
+    [[nodiscard]] inline int yaw_solve_status() const noexcept {
+        return yaw_solver_.last_status;
+    }
+    // 取第 k 个节点的状态。注意 control_traj 的时间标签是 t_current + k*dt，
+    // 这里的 k 是节点下标、不是秒。早期实现直接把 k 当时间传给 state_at()，
+    // 在 time_in_traj=0、horizon*dt=1.0s 时会被 clamp 到最后一个节点（+1 s），
+    // 于是同一帧里 p/v 取到 +1 s、a 取到 0 s，三路时基相差 1 s。
     [[nodiscard]] inline GimbalState step_state(size_t k) const noexcept {
         if (yaw_control_traj_.empty() || pitch_control_traj_.empty())
             return {};
         const size_t yaw_idx = std::min(k, yaw_control_traj_.size() - 1);
         const size_t pitch_idx = std::min(k, pitch_control_traj_.size() - 1);
+        const double yaw_t0 = yaw_control_traj_.get_prefix().front();
+        const double pitch_t0 = pitch_control_traj_.get_prefix().front();
         return GimbalState(
-            yaw_control_traj_.state_at(yaw_idx),
-            pitch_control_traj_.state_at(pitch_idx)
+            yaw_control_traj_.state_at(
+                yaw_t0 + static_cast<double>(yaw_idx) * yaw_solver_.params_.dt
+            ),
+            pitch_control_traj_.state_at(
+                pitch_t0 + static_cast<double>(pitch_idx) * pitch_solver_.params_.dt
+            )
         );
     }
 };

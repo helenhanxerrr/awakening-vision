@@ -186,7 +186,7 @@ inline void init(spdlog::level::level_enum level = spdlog::level::info) {
             3
         ); // max_files = 3
 
-        file_sink->set_pattern("[%Y-%m-%d %H:%M:%S] [%l] %v");
+        file_sink->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
 
         std::vector<spdlog::sink_ptr> sinks { console_sink, file_sink };
 
