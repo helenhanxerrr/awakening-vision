@@ -7,6 +7,7 @@
 #include "utils/utils.hpp"
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <opencv2/calib3d.hpp>
@@ -193,6 +194,19 @@ struct Web::Impl {
             );
         }
     }
+    // 调试绘制前检查目标状态是否在物理范围内。EKF 发散时（位置/速度达到 1e7 量级）
+    // 直接把结果交给 OpenCV 画线会在 imgproc 里段错误（general protection fault），
+    // 进程崩溃后 guard 会反复重启，网页随之卡死。发散状态下跳过目标叠加绘制即可。
+    static bool target_state_sane(const auto_aim::armor_point_motion_model::State& s) noexcept {
+        if (!s.x.allFinite())
+            return false;
+        const double pos_norm = s.pos().norm();
+        const double vel_norm = s.vel().norm();
+        const double r1 = s.r1();
+        const double r2 = s.r2();
+        return pos_norm > 0.05 && pos_norm < 50.0 && vel_norm < 50.0
+            && std::isfinite(r1) && std::isfinite(r2) && r1 < 5.0 && r2 < 5.0;
+    }
     void draw_auto_aim(cv::Mat& img, const VisionDebugCtx& ctx) const {
         if (img.empty()) {
             return;
@@ -203,7 +217,7 @@ struct Web::Impl {
         auto cmd = ctx.gimbal_cmd.get();
         auto fsm = ctx.auto_aim_fsm_state.get();
         armors.draw(img);
-        if (armor_target.check()) {
+        if (armor_target.check() && target_state_sane(armor_target.get_target_state())) {
             auto target_state = armor_target.get_target_state();
             target_state.predict(ctx.img_frame.get().timestamp, armor_target.target_number);
             auto armors_pose_in_odom = target_state.get_armors_pose(armor_target.target_number);
@@ -317,7 +331,9 @@ struct Web::Impl {
                     2
                 );
             }
-            if (cmd.aim_point.pose.translation().z() > 0.1) {
+            const auto aim_translation = cmd.aim_point.pose.translation();
+            if (aim_translation.allFinite() && aim_translation.z() > 0.1
+                && std::isfinite(cmd.v_yaw) && std::isfinite(cmd.v_pitch)) {
                 auto aim_point_img_points = utils::reprojection(
                     camera_info.camera_matrix,
                     camera_info.distortion_coefficients,

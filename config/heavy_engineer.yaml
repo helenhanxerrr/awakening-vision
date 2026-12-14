@@ -1,10 +1,11 @@
 mode: auto_aim
 enemy_color: blue
-bullet_speed: 21.0
+bullet_speed: 13.0
 
 serial:
   enable: true
-  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_3855315E3439-if00
+  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_2066328A4232-if00
+
   baud_rate: 115200
   read_buf_size: 4096
   # 同济协议：回传 ID 1 = 云台姿态（yaw/pitch/roll 度）、2 = 弹速；
@@ -50,7 +51,7 @@ a_send_gain:
   pitch: 1
 
 record:
- enable: true
+ enable: false
 
 debug_timing:
   enable: true
@@ -59,8 +60,8 @@ debug_timing:
 
 tf:
   camera_in_gimbal:
-    t: [0.1243369959333309, -0.00949820524867397, 0.04305656137429936]
-    R: [0.9993236802378205, 0.010992999275633908, -0.03509039872763259, -0.01215028318659872, 0.9993835055584672, -0.03293902603530663, 0.03470666700251979, 0.033343107002723305, 0.9988411707979308]
+    t: [-0.16691801979564933, -0.08301019765092593, -0.007808114177094339]
+    R: [-0.9836757422856508, 0.01557243560024113, 0.17927502137289011, -0.011697877345067406, -0.9996750312406619, 0.02264931742020404, 0.17956946762852977, 0.02018244691452819, 0.9835382428417049]
   shoot_in_gimbal:
     t: [0.1,0.0,0.0]
     R: [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
@@ -95,7 +96,8 @@ auto_exposure:
   control_interval_ms: 300
 
 armor_detector:
-  max_infer_num: 5
+  # 临时规避：5 路并发检测会触发 OpenCV/TBB 段错误；1 路串行后稳定（见 docs/heavy_engineer_debug_2026-12-14.md）
+  max_infer_num: 1
   # 当前使用 OpenVINO 后端；YOLOv8 关键点路径保留在 yolo_detector 下，便于回退对比。
   # yolo: 使用 同济迁移的 YOLOv8 关键点模型；openvino: 原 TUP/OpenVINO 路径。
   backend: openvino
@@ -112,7 +114,7 @@ armor_detector:
   net_detector:
     openvino:
       model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
-      device_name: "GPU"
+      device_name: "CPU"
       perf_mode: "THROUGHPUT"
       # priority: "HIGH"
       # scheduling_core_type: "PCORE_ONLY"
@@ -168,7 +170,7 @@ armor_detector:
 #  esekf_iter_num: 5
 
 armor_tracker:
-  esekf_iter_num: 5
+  esekf_iter_num: 3
 
   lost_time_thres: 0.5
   lost_time_thres_outpost: 2.0
@@ -176,7 +178,7 @@ armor_tracker:
 
   # 选帧开关：1=关闭；5=每 5 个“本可进入 EKF 的有效观测帧”只真正更新 1 次。
   # 仅降低 EKF 测量更新率，detector 仍按原帧率跑；用于模拟同济 20Hz 观测。
-  ekf_update_stride: 1
+  ekf_update_stride: 5
 
   # 匹配门控：100/5=20px 中心误差；非初始帧 200/5=40px。
   # 从 200/400 收回一半，观察武科灯条模型下的 found/ekf_frames 是否下降。
@@ -245,7 +247,7 @@ very_aimer:
 
   # 视觉端实际云台到位门控（只卡 yaw，pitch 不开火门限）
   # 总开关：true 启用下面的 yaw 到位门控；false 完全跳过门控
-  fire_gate_enable: false
+  fire_gate_enable: true
   # 进入窗口：|gimbal_yaw-target_yaw| < enter；退出窗口：> exit（迟滞）；连续保持 hold_ms 才允许开火
   fire_gate_yaw_enter_deg: 0.5
   fire_gate_yaw_exit_deg: 0.8
@@ -342,7 +344,7 @@ rune_aimer:
 camera: 
   type: hik
   hik_camera:
-    target_sn: DA1830801
+    target_sn: DA1465128
     adc_bit_depth_enable: false
     adc_bit_depth: Bits_8
     pixel_format: BayerRG8 #RGB8Packed
@@ -353,9 +355,9 @@ camera:
     offset_x: 0
     offset_y: 0
     acquisition_frame_rate_enable: true
-    acquisition_frame_rate: 150
-    exposure_time: 3000
-    gain: 16.0114
+    acquisition_frame_rate: 90
+    exposure_time: 4000
+    gain: 16.9089
     gamma_enable: false
     gamma: 0.7 #Bayer用不了
     trigger_mode: Off
@@ -399,15 +401,15 @@ camera:
     camera_matrix:
       rows: 3
       cols: 3
-      data: [1821.4481978384658, 0.0, 736.6216681635449,
-             0.0, 1820.9277593459756, 534.956060803036,
+      data: [2367.184296490882, 0.0, 740.2668365810323,
+             0.0, 2368.165646477091, 538.6828215770562,
              0.0, 0.0, 1.0]
     distortion_model: plumb_bob
     distortion_coefficients:
       rows: 1
       cols: 5
-      data: [-0.06840692473700945, 0.13119219768370766,
-             -0.0010804481976403753, -0.0006167391471516121, 0.0]
+      data: [-0.05197400957159403, 0.11373401094016819, -0.0011439129743892906,
+             0.00023023332271932993, 0.0]
     rectification_matrix:
       rows: 3
       cols: 3
@@ -417,9 +419,9 @@ camera:
     projection_matrix:
       rows: 3
       cols: 4
-      data: [1821.4481978384658, 0.0, 736.6216681635449, 0.0,
-             0.0, 1820.9277593459756, 534.956060803036, 0.0,
-             0.0, 0.0, 1.0, 0.0]
+      data: [2367.184296490882, 0.0, 740.2668365810323,
+             0.0, 0.0, 2368.165646477091, 538.6828215770562,
+             0.0, 0.0, 0.0, 1.0, 0.0]
     #12mm
     # image_width: 1440
     # image_height: 1080

@@ -587,6 +587,10 @@ std::vector<std::pair<int, Armor>> ArmorTarget::match_armor(
     for (int j = 0; j < n_obs; ++j) {
         bool in_gate = false;
         double min_total_cost = std::numeric_limits<double>::max();
+        double best_center_err = 0.0;
+        double best_angle_err = 0.0;
+        double best_side_err = 0.0;
+        int best_id = -1;
         for (std::size_t i = 0; i < maybe_visible.size(); ++i) { //抽象为4边形和4边形匹配
             const int id = maybe_visible[i];
 
@@ -641,10 +645,22 @@ std::vector<std::pair<int, Armor>> ArmorTarget::match_armor(
             }
             if (total_cost < min_total_cost) {
                 min_total_cost = total_cost;
+                best_center_err = center_err;
+                best_angle_err = angle_err;
+                best_side_err = side_length_err;
+                best_id = id;
             }
         }
         if (!in_gate) {
-            AWAKENING_WARN("match out of gate min total cost: {}", min_total_cost);
+            AWAKENING_WARN(
+                "match out of gate min total cost: {:.1f} id={} center_err={:.1f}px "
+                "angle_err={:.2f} side_err={:.3f}",
+                min_total_cost,
+                best_id,
+                best_center_err,
+                best_angle_err,
+                best_side_err
+            );
         }
     }
     for (auto [obs, i]: dta_utils::greedy_match(cost, n_obs, maybe_visible.size(), MAX_COST)) {
@@ -791,6 +807,15 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
         return cv::Rect(0, 0, image_size.width, image_size.height);
     }
 
+    // 跟踪状态发散（位置/速度非有限或量级异常）时，投影出的聚焦框会被裁剪成
+    // 贴边的小 ROI，后续 cv::resize 的 SIMD 路径可能越界读；此时退化为全图。
+    const auto& state = get_target_state();
+    if (!state.x.allFinite() || !std::isfinite(state.vel().norm())
+        || state.pos().norm() <= 0.0 || state.pos().norm() > 50.0
+        || state.vel().norm() > 50.0) {
+        return cv::Rect(0, 0, image_size.width, image_size.height);
+    }
+
     cv::Rect rect = expanded(timestamp, camera_cv_in_odom, camera_info, image_size);
     constexpr double expand_ratio = 1.4;
     constexpr double expand_ratio_base = 3.0;
@@ -844,6 +869,11 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
     int square_cy = ratio_rect.y + ratio_rect.height / 2;
     cv::Rect square(square_cx - side / 2, square_cy - side / 2, side, side);
     square &= img_rect;
+
+    // 过小的聚焦框没有检测价值，而且会让 resize 放大时读越界；退化为全图。
+    if (square.width < 64 || square.height < 64) {
+        return img_rect;
+    }
 
     return square;
 }
