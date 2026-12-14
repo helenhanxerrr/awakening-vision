@@ -6,6 +6,8 @@
 #include "utils/plotter.hpp"
 #include "utils/utils.hpp"
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <memory>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core/types.hpp>
@@ -650,6 +652,16 @@ struct Web::Impl {
 #endif
         constexpr size_t shm_max_size = 2 * 1024 * 1024;
         struct writer {
+            // 共享内存布局（与 web.py 的 read_jpeg_from_shared_memory 一致）：
+            //   [0..4)  uint32 写入序号 seq：写入中为奇数，写完为偶数
+            //   [4..8)  uint32 JPEG 字节数
+            //   [8..)   JPEG 数据
+            // 读端用前后两次序号判断这一帧是否被覆盖，避免把撕裂的 JPEG 推给浏览器。
+            static constexpr size_t kHeaderSize = 8;
+            static_assert(
+                std::atomic<uint32_t>::is_always_lock_free,
+                "frame seq must be lock-free"
+            );
             writer(const char* name, mode_t mode = 0666) {
                 fd_ = shm_open(name, O_CREAT | O_RDWR, mode);
                 if (fd_ == -1) {
@@ -689,12 +701,16 @@ struct Web::Impl {
                 std::vector<uchar> buf;
                 cv::imencode(".jpg", img, buf, jpeg_params);
 
-                if (buf.size() + 4 > shm_max_size)
+                if (buf.size() + kHeaderSize > shm_max_size)
                     return;
 
+                auto* seq = static_cast<std::atomic<uint32_t>*>(ptr_);
+                const uint32_t s = seq->load(std::memory_order_relaxed);
+                seq->store(s + 1, std::memory_order_relaxed);
                 uint32_t size = static_cast<uint32_t>(buf.size());
-                std::memcpy(ptr_, &size, 4);
-                std::memcpy(static_cast<char*>(ptr_) + 4, buf.data(), size);
+                std::memcpy(static_cast<char*>(ptr_) + 4, &size, 4);
+                std::memcpy(static_cast<char*>(ptr_) + kHeaderSize, buf.data(), size);
+                seq->store(s + 2, std::memory_order_release);
             }
             int fd_ { -1 };
             void* ptr_ { nullptr };
